@@ -1,0 +1,55 @@
+{
+  "manifestVersion": 1,
+  "id": "file-monitor",
+  "name": "File Monitor",
+  "version": "1.4.0",
+  "description": "实时监控文件变更——多选过滤（跨维度 AND/同维度 toggle）、智能识别助手名称、软件文件多级分类、SSE/轮询双通道实时推送、按过滤条件精确清空/清空全部、防抖 ID 预分配、内存上限保护、inotify 实例自适应管理",
+  "minAppVersion": "0.82.0",
+  "trust": "full-access",
+  "ui": {
+    "hostCapabilities": []
+  },
+  "activationEvents": ["onStartup"],
+  "contributes": {
+    "page": {
+      "title": { "zh": "文件监控", "en": "File Monitor" },
+      "route": "/page",
+      "icon": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><path d=\"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z\"/><polyline points=\"14 2 14 8 20 8\"/><line x1=\"16\" y1=\"13\" x2=\"8\" y2=\"13\"/><line x1=\"16\" y1=\"17\" x2=\"8\" y2=\"17\"/></svg>"
+    },
+    "widget": {
+      "title": { "zh": "监控", "en": "Monitor" },
+      "route": "/widget",
+      "icon": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><path d=\"M12 20V10\"/><path d=\"M18 20V4\"/><path d=\"M6 20v-4\"/></svg>"
+    },
+    "configuration": {
+      "properties": {
+        "maxEvents": {
+          "type": "integer",
+          "default": 200,
+          "title": "最大缓存事件数",
+          "description": "内存中保留的最大文件变更事件数"
+        },
+        "watchPaths": {
+          "type": "array",
+          "default": [],
+          "items": { "type": "string" },
+          "title": "额外监控路径",
+          "description": "除了默认工作目录外额外监控的目录（绝对路径）"
+        },
+        "debounceMs": {
+          "type": "integer",
+          "default": 200,
+          "title": "防抖延迟(ms)",
+          "description": "文件变更事件的防抖合并延迟毫秒数"
+        },
+        "ignoredPatterns": {
+          "type": "array",
+          "default": [".git", "node_modules", "dist", "build", ".next", ".turbo", "coverage", "__pycache__", ".venv", "*.log"],
+          "items": { "type": "string" },
+          "title": "忽略模式",
+          "description": "不监控的文件/目录名。如需排除 Hanako 内部数据目录，添加 \".hanako\""
+        }
+      }
+    }
+  }
+}
