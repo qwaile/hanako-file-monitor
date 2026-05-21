@@ -4,6 +4,30 @@
  * 提供 UI 页面渲染和 SSE 实时推送事件端点。
  */
 
+// ── 鉴权辅助函数 ──
+
+/** 从请求中提取 Bearer token（优先 header，fallback query param） */
+function extractToken(c) {
+  const authHeader = c.req.header("Authorization") || "";
+  if (authHeader.startsWith("Bearer ")) return authHeader.slice(7);
+  return c.req.query("token") || "";
+}
+
+/** 验证或设置鉴权 token：首次页面加载时捕获 token，后续 API 请求校验匹配 */
+function verifyOrSetAuth(ctx, c) {
+  const token = extractToken(c);
+  const api = ctx._fileMonitorApi;
+  if (!api || !api.verifyAuth) return true; // API 尚未就绪，放行
+  if (!api._authToken) {
+    // 首次加载：捕获 token（如果有），无条件放行
+    if (token) api.setAuthToken(token);
+    return true;
+  }
+  // 已有 token：校验匹配
+  return api.verifyAuth(token);
+}
+
+
 // ── 客户端 JavaScript（独立的字符串，避免模板嵌套冲突）──
 
 const CLIENT_JS = `
@@ -16,7 +40,7 @@ let lastEventId = 0;
 let eventCount = 0;
 let _pollTimer = null;
 
-// 带鉴权的 fetch 封装
+// 带鉴权的 fetch 封装（Bearer token + cookie 双通道）
 function authFetch(url, options) {
   options = options || {};
   options.headers = options.headers || {};
@@ -264,27 +288,8 @@ function clearEvents() {
   var hasFilter = activeFilters.types.size > 0 || activeFilters.sources.size > 0
     || activeFilters.categories.size > 0 || activeFilters.agents.size > 0;
   var confirmMsg = hasFilter ? '确定清空当前筛选的 ' + countVisible() + ' 条事件？' : '确定清空全部 ' + eventCount + ' 条事件？';
-  showConfirm(confirmMsg, function() {
-    doClear(hasFilter);
-  });
-}
+  if (!confirm(confirmMsg)) return;
 
-function showConfirm(msg, onOk) {
-  var overlay = document.getElementById('confirmOverlay');
-  var msgEl = document.getElementById('confirmMsg');
-  if (!overlay || !msgEl) return;
-  msgEl.textContent = msg;
-  overlay.style.display = 'flex';
-  document.getElementById('confirmOk').onclick = function() {
-    overlay.style.display = 'none';
-    if (onOk) onOk();
-  };
-  document.getElementById('confirmCancel').onclick = function() {
-    overlay.style.display = 'none';
-  };
-}
-
-function doClear(hasFilter) {
   var body = null;
   if (hasFilter) {
     body = JSON.stringify({
@@ -393,7 +398,9 @@ function connectSSE() {
   }
   try {
     var url = BASE + '/events';
-    if (HANA_TOKEN) url += '?token=' + encodeURIComponent(HANA_TOKEN);
+    if (HANA_TOKEN) {
+      url += (url.indexOf('?') === -1 ? '?' : '&') + 'token=' + encodeURIComponent(HANA_TOKEN);
+    }
     _sseConn = new EventSource(url);
     _sseConn.addEventListener('connected', function() {
       _sseActive = true;
@@ -539,7 +546,7 @@ function manualRefresh() {
 }
 
 if (window.parent) {
-  window.parent.postMessage({ type: 'ready' }, window.location.origin);
+  window.parent.postMessage({ type: 'ready' }, '*');
 }
 
 // 服务端注入的初始事件（已在 HTML 渲染时注入，绕过鉴权）
@@ -582,51 +589,52 @@ setTimeout(function() {
 }
 `;
 
-function renderPage(c, ctx, surface) {
+function renderPage(c, ctx, surface, mode) {
   const hanaCss = c.req.query("hana-css") || "";
   const theme = c.req.query("hana-theme") || "inherit";
   const base = `/api/plugins/${ctx.pluginId}`;
   const isWidget = surface === "widget";
+  const isEmpty = mode === "empty";
 
-  // 从请求获取 Auth token，注入前端供 SSE 连接使用
-  const authHeader = c.req.header("Authorization") || "";
-  let token = "";
-  if (authHeader.startsWith("Bearer ")) token = authHeader.slice(7);
-  if (!token) token = c.req.query("token") || "";
+  // 提取 token 用于鉴权传递
+  const token = extractToken(c);
+  const tokenJson = token ? JSON.stringify(token) : "null";
 
   // 处理清空请求：服务端清空缓冲区
   if (c.req.query("clear") === "1") {
     ctx._fileMonitorApi?.clearEvents?.();
   }
 
-  // 服务端注入当前事件，避免客户端初始加载时的额外请求
+  // 服务端注入当前事件，绕过客户端首次 fetch 的鉴权等待
+  // 当 mode="empty" 时，即使不经鉴权也渲染完整界面（无初始事件数据）
   const api = ctx._fileMonitorApi;
   const agentName = api?.agentName || "助手";
   let initEventsJson = "[]";
   let initStatsJson = '{"total":0,"recent5min":0,"byType":{}}';
   let initAgentsJson = "[]";
   let initCategoriesJson = "[]";
-  try {
-    const initEvents = api?.getEvents ? api.getEvents(50, 0) : [];
-    initEventsJson = JSON.stringify(initEvents);
-    const initStats = api?.getStats ? api.getStats() : { total: 0, recent5min: 0, byType: {} };
-    initStatsJson = JSON.stringify(initStats);
-    // 收集活跃的 agent 名称和软件子类别
-    const agentSet = new Set();
-    const categorySet = new Set();
-    for (const evt of initEvents) {
-      if (evt.agentName) agentSet.add(evt.agentName);
-      if (evt.softwareCategory) categorySet.add(evt.softwareCategory);
-    }
-    initAgentsJson = JSON.stringify([...agentSet]);
-    initCategoriesJson = JSON.stringify([...categorySet]);
-  } catch {}
+  if (!isEmpty) {
+    try {
+      const initEvents = api?.getEvents ? api.getEvents(50, 0) : [];
+      initEventsJson = JSON.stringify(initEvents);
+      const initStats = api?.getStats ? api.getStats() : { total: 0, recent5min: 0, byType: {} };
+      initStatsJson = JSON.stringify(initStats);
+      // 收集活跃的 agent 名称和软件子类别
+      const agentSet = new Set();
+      const categorySet = new Set();
+      for (const evt of initEvents) {
+        if (evt.agentName) agentSet.add(evt.agentName);
+        if (evt.softwareCategory) categorySet.add(evt.softwareCategory);
+      }
+      initAgentsJson = JSON.stringify([...agentSet]);
+      initCategoriesJson = JSON.stringify([...categorySet]);
+    } catch {}
+  }
 
   // 替换占位符
   const clientJs = CLIENT_JS
     .replace("API_BASE_PLACEHOLDER", base)
     .replace("WIDGET_PLACEHOLDER", isWidget ? "true" : "false");
-  const tokenJson = JSON.stringify(token);
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -751,56 +759,6 @@ function renderPage(c, ctx, surface) {
       z-index: 999;
     }
     .toast.show { opacity: 1; }
-    .confirm-overlay {
-      position: fixed;
-      inset: 0;
-      background: rgba(0,0,0,0.35);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      z-index: 9999;
-    }
-    .confirm-dialog {
-      background: var(--bg-card, #fff);
-      border-radius: 10px;
-      padding: 20px 24px;
-      max-width: 340px;
-      width: 90%;
-      box-shadow: 0 8px 32px rgba(0,0,0,0.18);
-      text-align: center;
-    }
-    .confirm-msg {
-      font-size: 14px;
-      color: var(--text, #1a1a2e);
-      margin-bottom: 16px;
-      line-height: 1.5;
-    }
-    .confirm-buttons {
-      display: flex;
-      gap: 10px;
-      justify-content: center;
-    }
-    .confirm-btn {
-      padding: 6px 20px;
-      border-radius: 6px;
-      border: 1px solid var(--border, #ddd);
-      font-size: 13px;
-      cursor: pointer;
-      background: var(--bg-card, #fff);
-      color: var(--text, #1a1a2e);
-      transition: all 0.15s;
-    }
-    .confirm-btn:hover {
-      opacity: 0.85;
-    }
-    .confirm-ok {
-      background: #ef4444;
-      color: #fff;
-      border-color: #ef4444;
-    }
-    .confirm-ok:hover {
-      background: #dc2626;
-    }
     .event-path-row { display: flex; align-items: flex-start; gap: 4px; }
     .event-path-text {
       flex: 1;
@@ -878,19 +836,10 @@ function renderPage(c, ctx, surface) {
     </li>
   </ul>
   <div class="toast" id="toast"></div>
-  <div class="confirm-overlay" id="confirmOverlay" style="display:none">
-    <div class="confirm-dialog">
-      <p class="confirm-msg" id="confirmMsg"></p>
-      <div class="confirm-buttons">
-        <button class="confirm-btn confirm-cancel" id="confirmCancel">取消</button>
-        <button class="confirm-btn confirm-ok" id="confirmOk">确定</button>
-      </div>
-    </div>
-  </div>
   <script>window.__HANA_TOKEN__ = ${tokenJson};</script>
   <script>window.__fmInitEvents = ${initEventsJson}; window.__fmInitStats = ${initStatsJson}; window.__fmInitAgents = ${initAgentsJson}; window.__fmInitCategories = ${initCategoriesJson};</script>
+  <script>if(window.parent){window.parent.postMessage({type:'ready'},'*')}</script>
   <script>${clientJs}</script>
-  <script>window.parent?.postMessage({type:'ready'},'*');</script>
 </body>
 </html>`;
 }
@@ -899,7 +848,13 @@ function renderPage(c, ctx, surface) {
 function renderLoading(c, ctx, surface) {
   const isWidget = surface === "widget";
   const base = `/api/plugins/${ctx.pluginId}`;
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:-apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;color:#999;font-size:${isWidget?"12px":"14px"};background:transparent;gap:8px}@keyframes dots{0%,20%{content:''}40%{content:'.'}60%{content:'..'}80%,100%{content:'...'}}#dots::after{content:'';animation:dots 2s infinite}</style></head><body><p>⏳ 文件监控正在初始化<span id="dots"></span></p><p style="font-size:11px;color:#bbb">初始化完成后将自动刷新</p><script>window.parent?.postMessage({type:"ready"},window.location.origin);let n=0;function poll(){fetch('${base}/history',{credentials:'include'}).then(r=>r.ok&&r.json().then(d=>{if(Array.isArray(d)&&d.length>0||++n>3&&r.ok)location.reload()})).catch(()=>{}).finally(()=>{if(n<10)setTimeout(poll,3000)})}setTimeout(poll,3000);</script></body></html>`;
+  // 获取 token 以绕过鉴权（优先 header，fallback query）
+  const authHeader = c.req.header("Authorization") || "";
+  let token = "";
+  if (authHeader.startsWith("Bearer ")) token = authHeader.slice(7);
+  if (!token) token = c.req.query("token") || "";
+  const authHeaderObj = token ? `{headers:{'Authorization':'Bearer ${token.replace(/'/g, "\\'")}'}}` : "{}";
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:-apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;color:#999;font-size:${isWidget?"12px":"14px"};background:transparent;gap:8px}@keyframes dots{0%,20%{content:''}40%{content:'.'}60%{content:'..'}80%,100%{content:'...'}}#dots::after{content:'';animation:dots 2s infinite}</style></head><body><p>⏳ 文件监控正在初始化<span id="dots"></span></p><p style="font-size:11px;color:#bbb">初始化完成后将自动刷新</p><script>window.parent?.postMessage({type:'ready'},'*');let n=0;function poll(){fetch('${base}/history',${authHeaderObj}).then(r=>r.ok&&r.json().then(d=>{if(Array.isArray(d)&&d.length>0||++n>3&&r.ok)location.reload()})).catch(()=>{}).finally(()=>{if(n<10)setTimeout(poll,3000)})}setTimeout(poll,3000);<\/script></body></html>`;
 }
 
 /** 获取 API（可能还未就绪） */
@@ -916,23 +871,29 @@ export default function registerFileMonitorRoutes(app, ctx) {
   let sseConnections = 0;
   const MAX_SSE_CONNECTIONS = 10;
 
-  // 页面
+  // 页面 — 请求时才检查 API 是否就绪
+  // 注意：不因鉴权失败返回 401，因为桌面端 iframe 可能无法获取 token。
+  // 无鉴权时仅渲染空数据页面，客户端 JS 后续通过带 token 的 authFetch 拉取数据。
   app.get("/page", (c) => {
     const api = getApi(ctx);
     if (!api) return c.html(renderLoading(c, ctx, "page"));
-    return c.html(renderPage(c, ctx, "page"));
+    // 尝试鉴权但不阻塞渲染：失败时仍渲染页面（仅无初始数据）
+    const authorized = verifyOrSetAuth(ctx, c);
+    return c.html(renderPage(c, ctx, "page", authorized ? undefined : "empty"));
   });
 
   app.get("/widget", (c) => {
     const api = getApi(ctx);
     if (!api) return c.html(renderLoading(c, ctx, "widget"));
-    return c.html(renderPage(c, ctx, "widget"));
+    const authorized = verifyOrSetAuth(ctx, c);
+    return c.html(renderPage(c, ctx, "widget", authorized ? undefined : "empty"));
   });
 
   // API: 获取历史事件
   app.get("/history", (c) => {
     const api = getApi(ctx);
     if (!api) return c.json([]);
+    if (!verifyOrSetAuth(ctx, c)) return c.json({ error: "unauthorized" }, 401);
     const limit = parseInt(c.req.query("limit")) || 50;
     const since = parseInt(c.req.query("since")) || 0;
     return c.json(api.getEvents(limit, since));
@@ -942,12 +903,14 @@ export default function registerFileMonitorRoutes(app, ctx) {
   app.get("/stats", (c) => {
     const api = getApi(ctx);
     if (!api) return c.json({ total: 0, recent5min: 0, byType: {} });
+    if (!verifyOrSetAuth(ctx, c)) return c.json({ error: "unauthorized" }, 401);
     return c.json(api.getStats());
   });
 
   // API: 清空事件（支持过滤条件：按当前筛选仅清空匹配的事件）
   app.post("/clear", async (c) => {
     const api = getApi(ctx);
+    if (!verifyOrSetAuth(ctx, c)) return c.json({ error: "unauthorized" }, 401);
     let filters = null;
     try {
       const body = await c.req.json();
@@ -973,6 +936,7 @@ export default function registerFileMonitorRoutes(app, ctx) {
   app.get("/events", (c) => {
     const api = getApi(ctx);
     if (!api) return c.json({ error: "API not ready" }, 503);
+    if (!verifyOrSetAuth(ctx, c)) return c.json({ error: "unauthorized" }, 401);
 
     if (sseConnections >= MAX_SSE_CONNECTIONS) {
       return c.json({ error: "too many SSE connections" }, 503);
