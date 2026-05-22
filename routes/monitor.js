@@ -284,47 +284,128 @@ function updateStats(stats) {
   }
 }
 
+/** 显示确认弹窗，返回 Promise<boolean> */
+function showConfirmModal(msg) {
+  return new Promise(function(resolve) {
+    var overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    
+    var card = document.createElement('div');
+    card.className = 'confirm-card';
+    
+    var icon = document.createElement('div');
+    icon.className = 'confirm-icon';
+    icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 9v4"/><path d="M12 17v.01"/><circle cx="12" cy="12" r="10"/></svg>';
+    
+    var text = document.createElement('div');
+    text.className = 'confirm-text';
+    text.textContent = msg;
+    
+    var actions = document.createElement('div');
+    actions.className = 'confirm-actions';
+    
+    var cancelBtn = document.createElement('button');
+    cancelBtn.className = 'confirm-btn confirm-cancel';
+    cancelBtn.textContent = '取消';
+    cancelBtn.onclick = function() {
+      close();
+      resolve(false);
+    };
+    
+    var okBtn = document.createElement('button');
+    okBtn.className = 'confirm-btn confirm-ok';
+    okBtn.textContent = '确定';
+    okBtn.onclick = function() {
+      close();
+      resolve(true);
+    };
+    
+    function close() {
+      overlay.classList.remove('active');
+      card.classList.remove('active');
+      setTimeout(function() {
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      }, 200);
+    }
+    
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    card.appendChild(icon);
+    card.appendChild(text);
+    card.appendChild(actions);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    
+    // 触发入场动画
+    requestAnimationFrame(function() {
+      overlay.classList.add('active');
+      card.classList.add('active');
+    });
+    
+    // 点击遮罩层取消
+    overlay.addEventListener('click', function(e) {
+      if (e.target === overlay) {
+        close();
+        resolve(false);
+      }
+    });
+    
+    // ESC 键取消
+    function onKeyDown(e) {
+      if (e.key === 'Escape') {
+        close();
+        resolve(false);
+        document.removeEventListener('keydown', onKeyDown);
+      }
+    }
+    document.addEventListener('keydown', onKeyDown);
+  });
+}
+
 function clearEvents() {
   var hasFilter = activeFilters.types.size > 0 || activeFilters.sources.size > 0
     || activeFilters.categories.size > 0 || activeFilters.agents.size > 0;
   var confirmMsg = hasFilter ? '确定清空当前筛选的 ' + countVisible() + ' 条事件？' : '确定清空全部 ' + eventCount + ' 条事件？';
-  if (!confirm(confirmMsg)) return;
-
-  var body = null;
-  if (hasFilter) {
-    body = JSON.stringify({
-      types: Array.from(activeFilters.types),
-      sources: Array.from(activeFilters.sources),
-      categories: Array.from(activeFilters.categories),
-      agents: Array.from(activeFilters.agents)
-    });
-  }
-  authFetch(BASE + '/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      showToast('已清空 ' + (data.cleared || 0) + ' 条事件');
-      // 重新拉取剩余事件
-      return authFetch(BASE + '/history?limit=200');
-    })
-    .then(function(r) { return r.json(); })
-    .then(function(allEvents) {
-      var list = document.getElementById('eventList');
-      list.innerHTML = '';
-      eventCount = 0;
-      lastEventId = 0;
-      if (Array.isArray(allEvents) && allEvents.length > 0) {
-        for (var i = allEvents.length - 1; i >= 0; i--) {
-          if (allEvents[i].id > lastEventId) lastEventId = allEvents[i].id;
+  
+  showConfirmModal(confirmMsg).then(function(confirmed) {
+    if (!confirmed) return;
+    
+    var body = null;
+    if (hasFilter) {
+      body = JSON.stringify({
+        types: Array.from(activeFilters.types),
+        sources: Array.from(activeFilters.sources),
+        categories: Array.from(activeFilters.categories),
+        agents: Array.from(activeFilters.agents)
+      });
+    }
+    authFetch(BASE + '/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body })
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        showToast('已清空 ' + (data.cleared || 0) + ' 条事件');
+        // 重新拉取剩余事件
+        return authFetch(BASE + '/history?limit=200');
+      })
+      .then(function(r) { return r.json(); })
+      .then(function(allEvents) {
+        var list = document.getElementById('eventList');
+        list.innerHTML = '';
+        eventCount = 0;
+        lastEventId = 0;
+        if (Array.isArray(allEvents) && allEvents.length > 0) {
+          for (var i = allEvents.length - 1; i >= 0; i--) {
+            if (allEvents[i].id > lastEventId) lastEventId = allEvents[i].id;
+          }
+          appendEvents(allEvents);
+        } else {
+          list.innerHTML = '<li class="empty-state" id="emptyState"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg><p>\u5df2\u6e05\u7a7a</p></li>';
         }
-        appendEvents(allEvents);
-      } else {
-        list.innerHTML = '<li class="empty-state" id="emptyState"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg><p>\u5df2\u6e05\u7a7a</p></li>';
-      }
-      fetchStats();
-    })
-    .catch(function() {
-      showToast('清空失败，请稍后重试');
-    });
+        fetchStats();
+      })
+      .catch(function() {
+        showToast('清空失败，请稍后重试');
+      });
+  });
 }
 
 /** 统计当前筛选条件下可见的事件数 */
@@ -759,6 +840,83 @@ function renderPage(c, ctx, surface, mode) {
       z-index: 999;
     }
     .toast.show { opacity: 1; }
+    .confirm-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.35);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+    .confirm-overlay.active { opacity: 1; }
+    .confirm-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px 28px 20px;
+      width: 320px;
+      max-width: 90vw;
+      box-shadow: 0 8px 32px rgba(0,0,0,0.15);
+      transform: scale(0.92) translateY(8px);
+      transition: transform 0.2s ease, opacity 0.2s ease;
+      opacity: 0;
+    }
+    .confirm-card.active {
+      transform: scale(1) translateY(0);
+      opacity: 1;
+    }
+    .confirm-icon {
+      text-align: center;
+      margin-bottom: 12px;
+    }
+    .confirm-icon svg {
+      width: 32px;
+      height: 32px;
+      stroke: #f59e0b;
+    }
+    .confirm-text {
+      text-align: center;
+      font-size: 14px;
+      line-height: 1.6;
+      color: var(--text);
+      margin-bottom: 20px;
+      word-break: break-word;
+    }
+    .confirm-actions {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+    }
+    .confirm-btn {
+      padding: 7px 24px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 13px;
+      font-family: var(--font);
+      cursor: pointer;
+      transition: all 0.15s;
+      min-width: 80px;
+    }
+    .confirm-cancel {
+      background: var(--bg-card);
+      color: var(--text-secondary);
+    }
+    .confirm-cancel:hover {
+      border-color: var(--text-secondary);
+      color: var(--text);
+    }
+    .confirm-ok {
+      background: #ef4444;
+      color: #fff;
+      border-color: #ef4444;
+    }
+    .confirm-ok:hover {
+      background: #dc2626;
+      border-color: #dc2626;
+    }
     .event-path-row { display: flex; align-items: flex-start; gap: 4px; }
     .event-path-text {
       flex: 1;
